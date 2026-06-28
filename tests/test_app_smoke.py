@@ -10,6 +10,7 @@ to prove the pages actually rendered their main flow rather than an early stop.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -80,6 +81,11 @@ def patch_data(monkeypatch, market):
     markets_by_ticker = {event_ticker: [market]}
 
     monkeypatch.setattr(data, "build_client", lambda: (FakeClient(), True, None))
+    monkeypatch.setattr(
+        data,
+        "get_sports_manager",
+        lambda: SimpleNamespace(available=False, warnings=[]),
+    )
     monkeypatch.setattr(data, "fetch_open_events", lambda _c, **k: [])
     monkeypatch.setattr(data, "fetch_sports_taxonomy", lambda _c: ([], {}))
     monkeypatch.setattr(

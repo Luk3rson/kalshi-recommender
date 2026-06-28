@@ -178,13 +178,11 @@ def live_panel() -> None:
 
     if details:
         scores = live_scores(details)
-        name_by_id = {
-            (m.get("custom_strike") or {}).get("soccer_team"): m.get("yes_sub_title")
-            for m in combined
-            if (m.get("custom_strike") or {}).get("soccer_team")
-        }
-        home_name = name_by_id.get(home_id) or "Home"
-        away_name = name_by_id.get(away_id) or "Away"
+        matchup = group.get("matchup", "")
+        matchup_parts = matchup.split(" vs ", 1)
+        home_name, away_name = (
+            matchup_parts if len(matchup_parts) == 2 else ("Home", "Away")
+        )
         status_text = (
             details.get("status_text") or details.get("match_status") or "live"
         )
@@ -253,6 +251,10 @@ if open_markets:
     selected_market = st.selectbox(
         "Market", options=open_markets, format_func=_mkt_label, key="watch_market"
     )
+    selected_market = {
+        **selected_market,
+        "_game_matchup": group.get("matchup", ""),
+    }
     sizer.render_sizer(
         client, selected_market, settings, selected_game_start=grp_start
     )

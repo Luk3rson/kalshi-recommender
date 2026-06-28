@@ -32,6 +32,50 @@ from kalshi.risk import (
     mid_price_series_from_candlesticks,
     mid_prices_from_candlesticks,
 )
+from providers import SportsDataManager
+from providers.models import SportsContext
+
+
+@st.cache_resource(show_spinner=False)
+def get_sports_manager() -> SportsDataManager:
+    """Build the secondary sports-data manager once per session.
+
+    Cached as a resource so every page shares one provider instance (and one TTL
+    cache), reusing cached responses instead of issuing duplicate requests. This
+    only AUGMENTS Kalshi analysis; it is built from environment config and never
+    raises, so a disabled or misconfigured provider degrades gracefully.
+    """
+    return SportsDataManager.from_env()
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def resolve_fixture_id(
+    _manager: SportsDataManager,
+    home_team: str | None,
+    away_team: str | None,
+    date_iso: str | None,
+) -> str | None:
+    """Resolve a provider fixture id from a Kalshi matchup (cached, never raises).
+
+    ``_manager`` is excluded from the cache key (leading underscore); resolution
+    is keyed by team names + date so repeated lookups across pages reuse it.
+    """
+    try:
+        return _manager.resolve_fixture(
+            home_team=home_team, away_team=away_team, date=date_iso
+        )
+    except Exception:  # noqa: BLE001 - augmentation must never break a page
+        return None
+
+
+def fetch_sports_context(
+    _manager: SportsDataManager, match_id: str, backed_team: str | None
+) -> SportsContext | None:
+    """Fetch live context using the provider's shared, phase-aware TTL cache."""
+    try:
+        return _manager.build_sports_context(match_id, backed_team)
+    except Exception:  # noqa: BLE001 - augmentation must never break a page
+        return None
 
 
 @st.cache_resource(show_spinner=False)

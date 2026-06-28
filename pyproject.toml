@@ -30,4 +30,4 @@ packages = ["src/kalshi"]
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
 testpaths = ["tests"]
-addopts = "--cov=src/kalshi --cov-report=term-missing --cov-fail-under=85"
+addopts = "--cov=src/kalshi --cov=src/providers --cov-report=term-missing --cov-fail-under=85"

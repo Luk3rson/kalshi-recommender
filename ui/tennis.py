@@ -28,6 +28,7 @@ from kalshi.markets import (
     series_ticker_for_market,
     tennis_live_score,
 )
+from kalshi.recommendations import RecommendationInput, recommend
 from kalshi.tennis import (
     DEFAULT_ABILITY_SPREAD,
     POINT_LABELS,
@@ -43,7 +44,7 @@ from kalshi.tennis import (
 )
 from ui import data
 from ui.settings import Settings
-from ui.sizer import render_order_ticket
+from ui.sizer import render_order_ticket, _render_recommendation
 
 TENNIS_SPORT = "Tennis"
 
@@ -870,6 +871,9 @@ class EdgeResult:
     fair_cents: float  # MC mean fair price (cents)
     naive_edge: float  # edge vs breakeven on the mean (probability units)
     side_mean: float  # mean model win prob for the side
+    implied_probability: float
+    estimated_probability: float
+    fee_per_contract: float
     range_lo: float  # 5th percentile of the side's win-prob range
     range_hi: float  # 95th percentile
     range_std: float  # standard deviation of the range
@@ -936,6 +940,9 @@ def _evaluate_edge(
         fair_cents=side_mean * 100.0,
         naive_edge=naive_pick.edge if naive_pick else pick.edge,
         side_mean=side_mean,
+        implied_probability=pick.implied_probability,
+        estimated_probability=pick.estimated_probability,
+        fee_per_contract=pick.fee_per_contract,
         range_lo=_percentile(side_dist, 5.0),
         range_hi=_percentile(side_dist, 95.0),
         range_std=statistics.pstdev(side_dist) if len(side_dist) > 1 else 0.0,
@@ -1075,6 +1082,22 @@ def _render_sizing(
     rec[3].metric("Actual stake", f"${edge.actual_stake:,.2f}")
     if edge.contracts == 0:
         st.warning("Bankroll is too small to buy a single contract at this price.")
+
+    recommendation = recommend(
+        RecommendationInput(
+            market_price=edge.ask / 100.0,
+            implied_probability=edge.implied_probability,
+            estimated_probability=edge.estimated_probability,
+            edge=edge.naive_edge,
+            raw_edge=edge.side_mean - edge.implied_probability,
+            kelly_fraction=edge.adj_full,
+            fractional_kelly=edge.used_fraction,
+            expected_fees=edge.fee_per_contract,
+            bankroll=settings.bankroll,
+        )
+    )
+    st.divider()
+    _render_recommendation(recommendation)
 
     # Sanity guard: in a live match-winner, model and market should broadly agree
     # on who is winning. A huge gap on the recommended side almost always means

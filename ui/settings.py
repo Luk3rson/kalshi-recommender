@@ -39,6 +39,27 @@ class Settings:
         )
 
 
+def _render_sports_provider_status() -> None:
+    """Show the secondary sports-provider status without ever crashing the app.
+
+    Kalshi is the primary source; this only reports whether an augmenting sports
+    provider is active. Disabled is silent; misconfigured/unavailable warns; any
+    failure here is swallowed so the page still renders on Kalshi data alone.
+    """
+    try:
+        from ui import data
+
+        manager = data.get_sports_manager()
+        for warning in manager.warnings:
+            st.sidebar.warning(warning)
+        if manager.available:
+            st.sidebar.caption(
+                "Sports data: " + ", ".join(manager.provider_names) + " (augmenting)"
+            )
+    except Exception:  # noqa: BLE001 - status display must never break the app
+        pass
+
+
 def render_sidebar(
     client: KalshiClient | None, auth_ok: bool, auth_error: str | None = None
 ) -> Settings:
@@ -51,6 +72,8 @@ def render_sidebar(
         st.sidebar.success(f"Credentials loaded (key {masked})")
     elif auth_error:
         st.sidebar.error(auth_error)
+
+    _render_sports_provider_status()
 
     st.sidebar.divider()
     st.sidebar.subheader("Bankroll")

@@ -21,6 +21,8 @@ from kalshi.client import KalshiAPIError, KalshiClient
 from kalshi.fees import FeeModel
 from kalshi.kelly import kelly_for_contract
 from kalshi.markets import (
+    fp_to_float,
+    game_key,
     market_label,
     parse_ts,
     price_cents_for_side,
@@ -28,7 +30,10 @@ from kalshi.markets import (
     series_ticker_for_market,
 )
 from kalshi.orders import to_book_order
+from kalshi.recommendations import Recommendation, RecommendationInput, recommend
+from providers.models import SportsContext
 from kalshi.risk import (
+    correlation_matrix,
     realized_volatility,
     sharpe_metrics,
     sigma_remaining,
@@ -67,6 +72,321 @@ _ORDER_MODES: dict[str, tuple[bool, str, str]] = {
         "rests as maker until matched or cancelled.",
     ),
 }
+
+
+def _market_liquidity(market: dict[str, Any], side: str) -> float | None:
+    """Best-effort displayed liquidity from market payload fields, when present."""
+    keys = (
+        f"{side}_ask_count",
+        f"{side}_ask_size",
+        f"{side}_ask_quantity",
+        f"{side}_volume",
+        "volume",
+        "open_interest",
+    )
+    for key in keys:
+        value = market.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return None
+
+
+def _portfolio_context(
+    client: KalshiClient,
+    market: dict[str, Any],
+    *,
+    side: str,
+    bankroll: float,
+    series_ticker: str | None,
+) -> tuple[float | None, float | None]:
+    """Return related exposure fraction and max empirical correlation if available."""
+    if bankroll <= 0:
+        return None, None
+
+    try:
+        positions = client.get_positions().get("market_positions", [])
+    except (AttributeError, KalshiAPIError):
+        return None, None
+
+    selected_game = game_key({"event_ticker": market.get("event_ticker") or market.get("ticker", "")})
+    related_exposure = 0.0
+    held: list[dict[str, Any]] = []
+    for position in positions:
+        qty = fp_to_float(position.get("position_fp"))
+        if qty == 0:
+            continue
+        held.append(position)
+        ticker = position.get("ticker", "")
+        if selected_game and game_key({"event_ticker": ticker}) == selected_game:
+            related_exposure += fp_to_float(position.get("market_exposure_dollars"))
+
+    exposure_fraction = related_exposure / bankroll if related_exposure > 0 else 0.0
+    max_corr = _max_position_correlation(client, market, held, side=side, series_ticker=series_ticker)
+    return exposure_fraction, max_corr
+
+
+def _max_position_correlation(
+    client: KalshiClient,
+    market: dict[str, Any],
+    positions: list[dict[str, Any]],
+    *,
+    side: str,
+    series_ticker: str | None,
+) -> float | None:
+    ticker = market.get("ticker")
+    if not ticker or not series_ticker or not positions:
+        return None
+
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    start_ts = now_ts - 2 * 60 * 60
+    series_by_key: dict[str, list[tuple[int, float]]] = {}
+    try:
+        current = data.fetch_mid_price_series(
+            client, series_ticker, ticker, side, start_ts, now_ts, 1
+        )
+    except KalshiAPIError:
+        return None
+    if current:
+        series_by_key["candidate"] = current
+
+    for position in positions:
+        pos_ticker = position.get("ticker")
+        if not pos_ticker or pos_ticker == ticker:
+            continue
+        pos_series = series_ticker_for_market({"ticker": pos_ticker})
+        qty = fp_to_float(position.get("position_fp"))
+        pos_side = "yes" if qty > 0 else "no"
+        if not pos_series:
+            continue
+        try:
+            pos_series_data = data.fetch_mid_price_series(
+                client, pos_series, pos_ticker, pos_side, start_ts, now_ts, 1
+            )
+        except KalshiAPIError:
+            continue
+        if pos_series_data:
+            series_by_key[pos_ticker] = pos_series_data
+
+    if len(series_by_key) < 2:
+        return None
+    result = correlation_matrix(series_by_key)
+    candidate_idx = result.labels.index("candidate")
+    corrs = [
+        corr
+        for idx, corr in enumerate(result.matrix[candidate_idx])
+        if idx != candidate_idx and corr is not None
+    ]
+    if not corrs:
+        return None
+    return max(corrs, key=abs)
+
+
+def _render_recommendation(rec: Recommendation) -> None:
+    st.markdown("#### Recommendation")
+    status = "complete"
+    if rec.action in {"Watch", "No Bet", "Reduce Exposure"}:
+        status = "error"
+    elif rec.action in {"Small Position"}:
+        status = "running"
+
+    with st.status(f"{rec.action} · {rec.score:.0f}/100", state=status, expanded=True):
+        top = st.columns(3)
+        top[0].metric("Action", rec.action)
+        top[1].metric("Score", f"{rec.score:.0f}/100")
+        top[2].metric("Confidence", f"{rec.confidence:.0f}%")
+        st.write(rec.summary)
+        if rec.reasons:
+            st.markdown("Reasons")
+            for reason in rec.reasons:
+                st.success(reason)
+        if rec.warnings:
+            st.markdown("Warnings")
+            for warning in rec.warnings:
+                st.warning(warning)
+
+
+_MATCHUP_SEPARATORS = (" vs. ", " vs ", " v. ", " v ", " @ ", " at ")
+_NON_SOCCER_MARKERS = (
+    " baseball ",
+    " basketball ",
+    " hockey ",
+    " tennis ",
+    " nfl ",
+    " mlb ",
+    " nba ",
+    " nhl ",
+    " dodgers",
+    " padres",
+)
+
+
+def _parse_matchup(title: str | None) -> tuple[str, str]:
+    """Best-effort (home, away) split of a Kalshi matchup title."""
+    text = (title or "").split(":", 1)[0].strip()
+    for sep in _MATCHUP_SEPARATORS:
+        if sep in text:
+            left, right = text.split(sep, 1)
+            return left.strip(), right.strip()
+    return "", ""
+
+
+def _supports_api_football(market: dict[str, Any]) -> bool:
+    """Reject markets that are clearly outside API-Football's soccer coverage."""
+    custom_strike = market.get("custom_strike") or {}
+    if custom_strike.get("soccer_team"):
+        return True
+    text = " " + " ".join(
+        str(market.get(key) or "").lower()
+        for key in ("title", "subtitle", "yes_sub_title", "series_ticker", "ticker")
+    )
+    return not any(marker in text for marker in _NON_SOCCER_MARKERS)
+
+
+def _backed_team_guess(market: dict[str, Any], side: str, home: str, away: str) -> str:
+    """Team the chosen side is backing: YES backs ``yes_sub_title``; NO the other."""
+    yes_team = (market.get("yes_sub_title") or "").strip()
+    low = yes_team.lower()
+    yes_is_home = bool(
+        yes_team and home and (low in home.lower() or home.lower() in low)
+    )
+    yes_is_away = bool(
+        yes_team and away and (low in away.lower() or away.lower() in low)
+    )
+    if side == "yes":
+        if yes_is_home:
+            return home
+        if yes_is_away:
+            return away
+        return ""
+    if yes_is_home:
+        return away
+    if yes_is_away:
+        return home
+    return ""
+
+
+def _utc_date_iso(value: datetime.datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc).date().isoformat()
+
+
+def _render_runtime_warnings(manager: Any) -> None:
+    for warning in getattr(manager, "runtime_warnings", []):
+        st.warning(warning)
+
+
+def _pair(for_value: Any, against_value: Any, suffix: str = "") -> str:
+    if for_value is None and against_value is None:
+        return "—"
+    fmt = lambda v: ("—" if v is None else (f"{v:g}{suffix}"))  # noqa: E731
+    return f"{fmt(for_value)} / {fmt(against_value)}"
+
+
+def _render_sports_context_summary(ctx: SportsContext) -> None:
+    cols = st.columns(4)
+    elapsed = f" {ctx.elapsed_minutes}'" if ctx.elapsed_minutes is not None else ""
+    cols[0].metric("Match", f"{ctx.match_status or '—'}{elapsed}")
+    cols[1].metric("Possession (for/vs)", _pair(ctx.possession_for, ctx.possession_against, "%"))
+    cols[2].metric(
+        "Shots / on tgt (for)",
+        _pair(ctx.shots_for, ctx.shots_on_target_for),
+    )
+    cols[3].metric("xG (for/vs)", _pair(ctx.expected_goals_for, ctx.expected_goals_against))
+    if ctx.formation_for or ctx.formation_against:
+        st.caption(
+            f"Formations — backed {ctx.formation_for or '?'} vs "
+            f"opponent {ctx.formation_against or '?'}"
+        )
+
+
+@st.fragment(run_every=15)
+def _sports_context_for_market(
+    selected_market: dict[str, Any],
+    side: str,
+    game_start: datetime.datetime | None,
+) -> SportsContext | None:
+    """Resolve a fixture for this market and fetch a live SportsContext.
+
+    Renders a self-contained live panel and refreshes it every 15 seconds.
+    Provider-level TTLs suppress unnecessary API calls in pre-match, early-live,
+    halftime, and finished phases. Returns the context for the recommendation
+    engine, or ``None`` whenever no provider data is available.
+    """
+    if not _supports_api_football(selected_market):
+        st.caption(
+            "External live data is unavailable for this market. API-Football "
+            "covers soccer only; Kalshi pricing and recommendation inputs remain active."
+        )
+        return None
+
+    try:
+        manager = data.get_sports_manager()
+    except Exception:  # noqa: BLE001 - provider wiring must never break sizing
+        return None
+    if not getattr(manager, "available", False):
+        return None
+
+    manager.reset_runtime_warnings()
+    matchup = (
+        selected_market.get("_game_matchup")
+        or selected_market.get("title")
+        or selected_market.get("yes_sub_title")
+        or ""
+    )
+    home_guess, away_guess = _parse_matchup(matchup)
+    backed_default = _backed_team_guess(selected_market, side, home_guess, away_guess)
+    date_iso = _utc_date_iso(game_start)
+
+    with st.expander("Live match data (API-Football)", expanded=True):
+        st.caption(
+            "Augments the recommendation with live football signals (possession, "
+            "shots, xG, cards, lineups, ...). Never changes Kelly sizing."
+        )
+        cols = st.columns(2)
+        home = cols[0].text_input("Home team", value=home_guess, key="af_home").strip()
+        away = cols[1].text_input("Away team", value=away_guess, key="af_away").strip()
+        backed = st.text_input("Backed team", value=backed_default, key="af_backed").strip()
+        manual = st.text_input(
+            "Fixture ID (optional override)",
+            key="af_fixture",
+            help="Paste an API-Football fixture id to skip name/date resolution.",
+        ).strip()
+
+        fixture_id = manual or None
+        if not fixture_id:
+            if not date_iso:
+                st.info("No game date to auto-resolve a fixture; enter a fixture id above.")
+                return None
+            fixture_id = data.resolve_fixture_id(manager, home or None, away or None, date_iso)
+        if not fixture_id:
+            st.info("No matching fixture found — recommendation uses Kalshi data only.")
+            _render_runtime_warnings(manager)
+            return None
+
+        player_or_team = backed or (selected_market.get("yes_sub_title") or "")
+        ctx = data.fetch_sports_context(
+            manager, str(fixture_id), player_or_team or None
+        )
+        if ctx is None:
+            st.info("Fixture found, but no live data is available yet.")
+            _render_runtime_warnings(manager)
+            return None
+
+        st.caption(
+            f"Fixture `{fixture_id}` · backing **{ctx.backed_team or 'unresolved'}**"
+        )
+        _render_sports_context_summary(ctx)
+        _render_runtime_warnings(manager)
+        return ctx
 
 
 def render_order_ticket(
@@ -561,8 +881,45 @@ def render_sizer(
             f"{effective_multiplier:.2f}x."
         )
 
-    # Flag the case where fees flip an otherwise-positive raw edge to no-bet.
     raw_edge = est_prob - result.implied_probability
+    portfolio_exposure, max_correlation = _portfolio_context(
+        client,
+        selected_market,
+        side=side,
+        bankroll=settings.bankroll,
+        series_ticker=series_t,
+    )
+    st.divider()
+    sports_context = _sports_context_for_market(
+        selected_market, side, selected_game_start
+    )
+    recommendation = recommend(
+        RecommendationInput(
+            market_price=price_cents / 100.0,
+            implied_probability=result.implied_probability,
+            estimated_probability=result.estimated_probability,
+            edge=result.edge,
+            raw_edge=raw_edge,
+            kelly_fraction=result.full_kelly_fraction,
+            fractional_kelly=result.used_fraction,
+            expected_fees=result.fee_per_contract,
+            sharpe=sm.sharpe_terminal,
+            annualized_sharpe=sm.sharpe_annualized,
+            volatility=vol_per_day,
+            volatility_adjustment=vol_mult,
+            time_remaining_minutes=sm.time_to_expiry_minutes
+            if sm.time_to_expiry_minutes > 0
+            else None,
+            portfolio_exposure=portfolio_exposure,
+            max_correlation=max_correlation,
+            bankroll=settings.bankroll,
+            liquidity=_market_liquidity(selected_market, side),
+            sports_context=sports_context,
+        )
+    )
+    _render_recommendation(recommendation)
+
+    # Flag the case where fees flip an otherwise-positive raw edge to no-bet.
     if not result.has_edge:
         if raw_edge > 0:
             st.info(

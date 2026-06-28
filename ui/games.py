@@ -558,7 +558,14 @@ def render_find_games(
                 "Favorite markets", options=results, format_func=_fav_label
             )
             if chosen:
-                selected_market = chosen["market"]
+                chosen_market = chosen["market"]
+                chosen_event = event_by_ticker.get(
+                    chosen_market.get("event_ticker"), {}
+                )
+                selected_market = {
+                    **chosen_market,
+                    "_game_matchup": matchup_name(chosen_event),
+                }
                 favored_side = chosen["side"]
                 st.caption(
                     f"Favored side: **{chosen['side'].upper()}** at "
@@ -646,16 +653,10 @@ def render_find_games(
 
         if live_details:
             scores = live_scores(live_details)
-            # Map team ids -> readable names via the winner markets.
-            name_by_id = {
-                (m.get("custom_strike") or {}).get("soccer_team"): m.get(
-                    "yes_sub_title"
-                )
-                for m in combined
-                if (m.get("custom_strike") or {}).get("soccer_team")
-            }
-            home_name = name_by_id.get(home_team_id) or "Home"
-            away_name = name_by_id.get(away_team_id) or "Away"
+            matchup_parts = group.get("matchup", "").split(" vs ", 1)
+            home_name, away_name = (
+                matchup_parts if len(matchup_parts) == 2 else ("Home", "Away")
+            )
             status_text = (
                 live_details.get("status_text")
                 or live_details.get("match_status")
@@ -722,6 +723,11 @@ def render_find_games(
             selected_market = st.selectbox(
                 "Market", options=open_markets, format_func=_mkt_label
             )
+            if selected_market:
+                selected_market = {
+                    **selected_market,
+                    "_game_matchup": group.get("matchup", ""),
+                }
             if live_details and selected_market:
                 sel_status = _in_money(selected_market)
                 if sel_status is True:
